@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: build, lint, test
+  build-linux:
+    name: build, lint, test (linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,4 +57,40 @@ jobs:
         with:
           name: riptl-linux-x86_64
           path: rust/target/release/riptl
+          if-no-files-found: error
+
+  build-windows:
+    name: build (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Build (release, MSVC)
+        working-directory: rust
+        run: cargo build --release --locked
+
+      - name: Smoke test (no args -> usage error text)
+        shell: pwsh
+        run: |
+          $out = & .\rust\target\release\riptl.exe 2>&1 | Out-String
+          if ($out -notmatch "missing address") { throw "unexpected output: $out" }
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: riptl-windows-x86_64
+          path: rust/target/release/riptl.exe
           if-no-files-found: error
