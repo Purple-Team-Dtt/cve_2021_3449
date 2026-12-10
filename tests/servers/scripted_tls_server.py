@@ -141,6 +141,8 @@ class Server:
         self.server_write_key = key_block[16:32]
         client_fixed_iv = key_block[32:36]
         self.server_fixed_iv = key_block[36:40]
+        self.client_write_key = client_write_key
+        self.client_fixed_iv = client_fixed_iv
 
         ctype, fin_rec = recv_record(self.rfile)
         assert ctype == 22, f'expected encrypted Finished, got {ctype}'
@@ -186,10 +188,63 @@ class Server:
         if mode == 'alert':
             ctype, body = recv_record(self.rfile)
             assert ctype == 22, f'expected encrypted record, got {ctype}'
+            if not self.verify_trigger_hello(body):
+                # the client did not send the CVE trigger: drop the connection
+                # instead of answering (the golden diff will catch it)
+                self.conn.close()
+                print('malformed trigger hello; closed', flush=True)
+                return
             self.send_encrypted(21, b'\x02\x28')  # fatal handshake_failure
             time.sleep(0.5)
             self.conn.close()
             print('fatal alert sent', flush=True)
+
+    def verify_trigger_hello(self, body):
+        """Decrypt the renegotiation ClientHello (client seq 1) and confirm
+        it is the CVE-2021-3449 trigger: supported_signature_algorithms
+        (ext 13) absent, supported_signature_algorithms_cert (ext 50)
+        present, renegotiation_info (ext 0xff01) present."""
+        explicit, ct = body[:8], body[8:]
+        plain_len = len(ct) - 16
+        seq = (1).to_bytes(8, 'big')
+        aad = seq + b'\x16\x03\x03' + plain_len.to_bytes(2, 'big')
+        try:
+            plain = AESGCM(self.client_write_key).decrypt(
+                self.client_fixed_iv + explicit, ct, aad)
+        except Exception:
+            print('trigger hello: decrypt failed', flush=True)
+            return False
+        if plain[0] != 1:
+            print('trigger hello: not a ClientHello', flush=True)
+            return False
+        # walk the hello: type(1) len(3) vers(2) random(32) sidLen sid
+        # ciphers ciphers comp comp extLen ext...
+        i = 4 + 2 + 32
+        sid_len = plain[i]
+        i += 1 + sid_len
+        cs_len = int.from_bytes(plain[i:i + 2], 'big')
+        i += 2 + cs_len
+        comp_len = plain[i]
+        i += 1 + comp_len
+        ext_len = int.from_bytes(plain[i:i + 2], 'big')
+        i += 2
+        end = i + ext_len
+        sig_algs = sig_algs_cert = reneg = False
+        while i + 4 <= end:
+            ext_type = int.from_bytes(plain[i:i + 2], 'big')
+            ext_len = int.from_bytes(plain[i + 2:i + 4], 'big')
+            if ext_type == 13:
+                sig_algs = True
+            if ext_type == 50:
+                sig_algs_cert = True
+            if ext_type == 0xff01:
+                reneg = True
+            i += 4 + ext_len
+        ok = (not sig_algs) and sig_algs_cert and reneg
+        if not ok:
+            print(f'trigger hello check: sig_algs={sig_algs} '
+                  f'sig_algs_cert={sig_algs_cert} reneg={reneg}', flush=True)
+        return ok
 
 
 def main():

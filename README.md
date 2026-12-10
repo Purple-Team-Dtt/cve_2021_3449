@@ -1,5 +1,7 @@
 # cve_2021_3449
 
+[![CI](https://github.com/Purple-Team-Dtt/cve_2021_3449/actions/workflows/ci.yml/badge.svg)](https://github.com/Purple-Team-Dtt/cve_2021_3449/actions/workflows/ci.yml)
+
 **riptl** — a Rust rework of a security-testing tool for
 **CVE-2021-3449** (the TLS 1.2 "ClientHello renegotiation" denial-of-service
 against OpenSSL servers before 1.1.1k).
