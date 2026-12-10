@@ -1,0 +1,7 @@
+flag needs an argument: -host
+Usage of BINARY:
+  -host string
+    	host:port to connect to
+  -sni string
+    	servername
+exit=2

@@ -1,0 +1,5 @@
+sending initial ClientHello
+connected
+sending malicious ClientHello
+malicious handshake failed, exploit might have worked: remote error: tls: handshake failure
+exit=0

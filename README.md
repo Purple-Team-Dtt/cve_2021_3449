@@ -1,0 +1,62 @@
+# cve_2021_3449
+
+**riptl** — a Rust rework of a security-testing tool for
+**CVE-2021-3449** (the TLS 1.2 "ClientHello renegotiation" denial-of-service
+against OpenSSL servers before 1.1.1k).
+
+The tool connects to a target as a TLS 1.2 client, completes an initial
+handshake, and then starts a renegotiation per RFC 5746 while sending a
+ClientHello that omits the `supported_signature_algorithms` extension but
+includes `supported_signature_algorithms_cert` — a combination that crashes
+vulnerable OpenSSL versions with a NULL-pointer dereference in
+`tls12_shared_sigalgs` ← `tls_post_process_client_hello`.
+
+The whole TLS 1.2 client stack is implemented in-tree (record layer, CBC/GCM/
+ChaCha20 bulk ciphers, RSA and ECDHE key agreement, handshake state machine,
+including two TLS-layer quirks of the reference behavior: the GCM AAD carries
+the plaintext record length and the explicit nonce is the sequence number).
+The ClientHello it emits is byte-identical to the reference implementation
+except for the 32-byte random.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+Requires a stable Rust toolchain. No `unsafe` is used.
+
+## Usage
+
+```
+riptl -host <host:port> [-sni <servername>]
+```
+
+All output goes to stderr; exit code is 1 only when the initial connection or
+handshake fails.
+
+| Verdict | Meaning |
+|---|---|
+| `connected` → `sending malicious ClientHello` → `malicious handshake failed, exploit might have worked: ...` | the server dropped or aborted the renegotiation handshake — for a vulnerable OpenSSL 1.1.1j this is the crash reaction; check server logs |
+| `server is not vulnerable, exploit failed` | the server answered the malformed hello with a bare `tls: handshake failure` |
+| `malicious renegotiation successful, exploit failed` | the server accepted the renegotiation |
+| `failed to connect: ...` | the initial TLS 1.2 handshake could not be completed |
+
+## Testing
+
+See [`tests/README.md`](tests/README.md). The golden suite (14 cases) verifies
+CLI behavior end to end, including against a live vulnerable OpenSSL 1.1.1j
+server running in Docker; `tests/mutation_check.sh` injects three plausible
+regressions and asserts the suite catches each.
+
+```sh
+cargo test                                   # crypto differential vectors
+bash tests/run_baseline.sh rust/target/debug/riptl
+```
+
+## Security notes
+
+- This is a denial-of-service *testing* tool for authorized security
+  assessments of systems you own or are permitted to test.
+- `cargo audit` findings for dependency crates are documented and accepted for
+  this use case; see the test README and the crate documentation.

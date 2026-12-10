@@ -1,0 +1,3 @@
+sending initial ClientHello
+failed to connect: read tcp 127.0.0.1:PORT->127.0.0.1:PORT: read: connection reset by peer
+exit=1

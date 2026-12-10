@@ -1,0 +1,34 @@
+[package]
+name = "riptl-cve-2021-3449"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "riptl"
+path = "src/main.rs"
+
+[dependencies]
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+des = "0.8"
+rc4 = "0.1"
+cbc = "0.1"
+rsa = { version = "0.9", features = ["sha2"] }
+ecdsa = "0.16"
+p256 = "0.13"
+p384 = "0.13"
+p521 = "0.13"
+ed25519 = "2"
+ed25519-dalek = "2"
+signature = "2"
+hex = "0.4"
+x509-parser = "0.16"
+rand = "0.8"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+elliptic-curve = "0.13"
+

@@ -1,0 +1,3 @@
+sending initial ClientHello
+failed to connect: remote error: tls: protocol version not supported
+exit=1

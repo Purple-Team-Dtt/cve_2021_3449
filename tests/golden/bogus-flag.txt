@@ -1,0 +1,7 @@
+flag provided but not defined: -bogus
+Usage of BINARY:
+  -host string
+    	host:port to connect to
+  -sni string
+    	servername
+exit=2

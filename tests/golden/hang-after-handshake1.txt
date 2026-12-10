@@ -1,0 +1,5 @@
+TIMEOUT
+sending initial ClientHello
+connected
+sending malicious ClientHello
+exit=0
