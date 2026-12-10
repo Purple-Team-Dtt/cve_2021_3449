@@ -27,6 +27,7 @@ jobs:
           PKG="riptl-${VERSION}-linux-x86_64"
           mkdir -p "dist/${PKG}"
           cp rust/target/release/riptl "dist/${PKG}/"
+          cp riptl.ps1 "dist/${PKG}/"
           cp README.md "dist/${PKG}/"
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
           sha256sum "dist/${PKG}.tar.gz" > "dist/${PKG}.tar.gz.sha256"
@@ -58,6 +59,7 @@ jobs:
           $pkg = "riptl-$version-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
           Copy-Item rust\target\release\riptl.exe "dist/$pkg/"
+          Copy-Item riptl.ps1 "dist/$pkg/"
           Copy-Item README.md "dist/$pkg/"
           Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip"
           $hash = (Get-FileHash "dist/$pkg.zip" -Algorithm SHA256).Hash.ToLower()

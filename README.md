@@ -35,6 +35,22 @@ cargo build --release
 
 Requires a stable Rust toolchain. No `unsafe` is used.
 
+## PowerShell version
+
+`riptl.ps1` is a pure PowerShell 7 implementation of the same tool — the
+TLS 1.2 client stack runs on raw TCP with .NET crypto primitives, and
+X25519 / ChaCha20 / Poly1305 (which .NET does not expose) are implemented
+in-script on `System.Numerics.BigInteger`. It passes the same 14-case golden
+suite as the Rust binary, including the live vulnerable-server case.
+
+```sh
+./riptl.ps1 -host <host:port> [-sni <servername>]
+./riptl.ps1 -SelfTest        # RFC vector self-tests (X25519, ChaCha20,
+                             # Poly1305, AEAD, P-256)
+```
+
+Requires PowerShell 7+ (pwsh).
+
 ## Usage
 
 ```

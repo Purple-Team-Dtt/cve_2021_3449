@@ -45,9 +45,12 @@ jobs:
       - name: Install python cryptography for the scripted TLS server
         run: pip3 install --quiet cryptography
 
-      - name: Golden suite (14 cases; the live vulnerable-server case
+      - name: Golden suite (Rust; 14 cases; the live vulnerable-server case
               auto-skips without its Docker container)
         run: bash tests/run_baseline.sh rust/target/release/riptl
+
+      - name: Golden suite (PowerShell client; requires pwsh + python cryptography)
+        run: bash tests/run_baseline.sh ./riptl.ps1
 
       - name: Mutation check (3/3 must be caught)
         run: bash tests/mutation_check.sh

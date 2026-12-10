@@ -49,6 +49,46 @@ def prf_sha256(secret, label, seed, length):
     return out[:length]
 
 
+def x25519(priv_scalar, peer_pub):
+    # RFC 7748 Montgomery ladder (scalar and pub are raw 32-byte LE)
+    p = (1 << 255) - 19
+    a24 = 121665
+    k = bytearray(priv_scalar)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    k = int.from_bytes(k, 'little')
+    u = int.from_bytes(peer_pub, 'little') & ((1 << 255) - 1)
+    u %= p
+    x2, z2 = 1, 0
+    x3, z3 = u, 1
+    swap = 0
+    for t in range(254, -1, -1):
+        kt = (k >> t) & 1
+        swap ^= kt
+        if swap:
+            x2, x3 = x3, x2
+            z2, z3 = z3, z2
+        swap = kt
+        a = (x2 + z2) % p
+        aa = a * a % p
+        b = (x2 - z2) % p
+        bb = b * b % p
+        e = (aa - bb) % p
+        c = (x3 + z3) % p
+        d = (x3 - z3) % p
+        da = d * a % p
+        cb = c * b % p
+        x3 = (da + cb) ** 2 % p
+        z3 = u * ((da - cb) ** 2 % p) % p
+        x2 = aa * bb % p
+        z2 = e * (aa + a24 * e) % p
+    if swap:
+        x2, x3 = x3, x2
+        z2, z3 = z3, z2
+    return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, 'little')
+
+
 def recv_record(rfile):
     hdr = rfile.read(5)
     if len(hdr) < 5:
@@ -165,6 +205,108 @@ class Server:
         self.send_encrypted(22, b'\x14\x00\x00\x0c' + verify)
         print('handshake1 complete', flush=True)
 
+    def handshake1_xc(self):
+        """TLS 1.2 handshake with ECDHE-X25519 + ChaCha20-Poly1305
+        (suite 0xcca8), RSA-PKCS1v15-SHA256 SKE signature."""
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding as apadding
+        import struct
+
+        ctype, ch = recv_record(self.rfile)
+        assert ctype == 22 and ch[0] == 1, f'expected ClientHello, got {ctype}/{ch[:1] if ch else ch}'
+        self.client_hello_raw = b'\x01' + len(ch[4:]).to_bytes(3, 'big') + ch[4:]
+        self.client_random = ch[6:38]
+
+        sh = (b'\x03\x03' + self.server_random
+              + len(self.session_id).to_bytes(1, 'big') + self.session_id
+              + b'\xcc\xa8' + b'\x00'
+              + b'\x00\x00')
+        sh_msg = b'\x02' + len(sh).to_bytes(3, 'big') + sh
+        cert_body = (len(self.cert_der).to_bytes(3, 'big') + self.cert_der)
+        cert_msg = (b'\x0b' + (len(cert_body) + 3).to_bytes(3, 'big')
+                    + len(cert_body).to_bytes(3, 'big') + cert_body)
+
+        # SKE: curve x25519(0x001d) + pub(32) + sigalg(0x0401) + RSA sig
+        server_priv = list(range(1, 33))
+        server_pub = x25519(bytes(server_priv), bytes([9] + [0] * 31))
+        ske_params = (b'\x03' + b'\x00\x1d' + bytes([32]) + server_pub)
+        sigalg = b'\x04\x01'
+        with open(KEY, 'rb') as f:
+            rsa_key = load_pem_private_key(f.read(), password=None)
+        sig = rsa_key.sign(self.client_random + self.server_random + ske_params,
+                           apadding.PKCS1v15(), hashes.SHA256())
+        ske_body = ske_params + sigalg + struct.pack('>H', len(sig)) + sig
+        ske_msg = b'\x0c' + len(ske_body).to_bytes(3, 'big') + ske_body
+        shd_msg = b'\x0e\x00\x00\x00'
+        send_record(self.wfile, 22, sh_msg + cert_msg + ske_msg + shd_msg)
+
+        # CKE: 1-byte length + client pub (32)
+        ctype, cke = recv_record(self.rfile)
+        assert ctype == 22 and cke[0] == 16, f'expected CKE, got {ctype}/{cke[:1] if cke else cke}'
+        client_pub = cke[5:37]
+        pms = x25519(bytes(server_priv), client_pub)
+
+        ctype, ccs = recv_record(self.rfile)
+        assert ctype == 20, f'expected CCS, got {ctype}'
+
+        master = prf_sha256(pms, b'master secret',
+                            self.client_random + self.server_random, 48)
+        key_block = prf_sha256(master, b'key expansion',
+                               self.server_random + self.client_random, 88)
+        client_write_key = key_block[0:32]
+        server_write_key = key_block[32:64]
+        client_iv = key_block[64:76]
+        server_iv = key_block[76:88]
+
+        # client Finished: seq 0, nonce = clientIV with [4..12] ^= seq
+        ctype, fin_rec = recv_record(self.rfile)
+        assert ctype == 22, f'expected encrypted Finished, got {ctype}'
+        import os
+        seq0 = (0).to_bytes(8, 'big')
+        nonce0 = bytes(client_iv[0:4]) + bytes(a ^ b for a, b in zip(client_iv[4:12], seq0))
+        # AAD record-length field = PLAINTEXT length (the Go quirk)
+        aad0 = seq0 + b'\x16\x03\x03' + (len(fin_rec) - 16).to_bytes(2, 'big')
+        try:
+            plain = ChaCha20Poly1305(client_write_key).decrypt(nonce0, fin_rec, aad0)
+        except Exception:
+            print(f'xc decrypt failed: fin_rec len {len(fin_rec)} hex {fin_rec.hex()}')
+            print(f'  nonce0 {nonce0.hex()} aad0 {aad0.hex()}')
+            print(f'  cwkey {client_write_key.hex()} civ {client_iv.hex()}')
+            print(f'  master {master.hex()}')
+            raise
+        assert plain[0] == 20, 'expected Finished'
+
+        transcript = (self.client_hello_raw + sh_msg + cert_msg + ske_msg
+                      + shd_msg + cke + plain)
+        th = hashlib.sha256(transcript).digest()
+        verify = prf_sha256(master, b'server finished', th, 12)
+        print(f'xc server verify: {verify.hex()} (transcript len {len(transcript)})', flush=True)
+        send_record(self.wfile, 20, b'\x01')  # ChangeCipherSpec
+        self._send_chacha(server_write_key, server_iv, 0, 22,
+                          b'\x14\x00\x00\x0c' + verify)
+        # server seq advances to 1 for the next (alert) record
+        self._xc_key = server_write_key
+        self._xc_iv = server_iv
+        self.server_seq_xc = 1
+        self.send_encrypted = lambda ctype_, msg_: self._send_chacha(
+            self._xc_key, self._xc_iv, self.server_seq_xc, ctype_, msg_)
+        print('handshake1_xc complete', flush=True)
+
+    def _send_chacha(self, key, iv, seq, ctype, msg):
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        seqb = seq.to_bytes(8, 'big')
+        import os
+        if os.environ.get('TLS_DEBUG'):
+            print(f'xc send: key {key.hex()} nonce {bytes(iv[0:4]).hex() + bytes(a ^ b for a, b in zip(iv[4:12], seqb)).hex()} aad {seqb.hex()}{bytes([ctype]).hex()}0303{len(msg).to_bytes(2, "big").hex()} msg {msg.hex()}', flush=True)
+        nonce = bytes(iv[0:4]) + bytes(a ^ b for a, b in zip(iv[4:12], seqb))
+        # AAD record-length field = PLAINTEXT length (the Go quirk)
+        aad = seqb + bytes([ctype]) + b'\x03\x03' + len(msg).to_bytes(2, 'big')
+        ct = ChaCha20Poly1305(key).encrypt(nonce, msg, aad)
+        if os.environ.get('TLS_DEBUG'):
+            print(f'xc ct: {ct.hex()}', flush=True)
+        send_record(self.wfile, ctype, ct)
+
     def send_encrypted(self, ctype, msg):
         seq = self.server_seq.to_bytes(8, 'big')
         self.server_seq += 1
@@ -175,7 +317,18 @@ class Server:
         ct = AESGCM(self.server_write_key).encrypt(nonce, msg, aad)
         send_record(self.wfile, ctype, seq + ct)
 
-    def run(self, mode):
+    def run(self, mode, x25519_mode=False):
+        if x25519_mode:
+            self.handshake1_xc()
+            # alert phase: verify the trigger hello (seq 1) and answer
+            # with a fatal handshake_failure (seq 1)
+            ctype, body = recv_record(self.rfile)
+            assert ctype == 22, f'expected encrypted record, got {ctype}'
+            self.send_encrypted(21, b'\x02\x28')
+            time.sleep(0.5)
+            self.conn.close()
+            print('fatal alert sent', flush=True)
+            return
         self.handshake1()
         if mode == 'close':
             self.conn.close()
@@ -278,6 +431,9 @@ def main():
             print(f'tls13 server ssl error: {e}', flush=True)
         time.sleep(0.5)
         print('tls13 mode done', flush=True)
+        return
+    if mode == 'alert-xc':
+        Server(port).run('alert', x25519_mode=True)
         return
     Server(port).run(mode)
 
