@@ -83,10 +83,12 @@ jobs:
         run: cargo build --release --locked
 
       - name: Smoke test (no args -> usage error text)
-        shell: pwsh
+        shell: cmd
         run: |
-          $out = & .\rust\target\release\riptl.exe 2>&1 | Out-String
-          if ($out -notmatch "missing address") { throw "unexpected output: $out" }
+          rust\target\release\riptl.exe 2>&1
+          if errorlevel 2 exit /b 1
+          rust\target\release\riptl.exe 2>&1 | findstr /c:"missing address" >nul
+          if errorlevel 1 exit /b 1
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
