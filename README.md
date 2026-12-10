@@ -18,6 +18,13 @@ the plaintext record length and the explicit nonce is the sequence number).
 The ClientHello it emits is byte-identical to the reference implementation
 except for the 32-byte random.
 
+## Download
+
+Prebuilt Linux x86_64 binaries are attached to every
+[release](../../releases) (`riptl-<version>-linux-x86_64.tar.gz`).
+Every commit is built by CI; the artifact from the latest run is also
+available in the Actions tab.
+
 ## Build
 
 ```sh

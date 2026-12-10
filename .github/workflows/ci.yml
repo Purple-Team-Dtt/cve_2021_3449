@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build, lint, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Build (release)
+        working-directory: rust
+        run: cargo build --release --locked
+
+      - name: Clippy
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit tests (crypto differential vectors)
+        working-directory: rust
+        run: cargo test
+
+      - name: Install python cryptography for the scripted TLS server
+        run: pip3 install --quiet cryptography
+
+      - name: Golden suite (14 cases; the live vulnerable-server case
+              auto-skips without its Docker container)
+        run: bash tests/run_baseline.sh rust/target/release/riptl
+
+      - name: Mutation check (3/3 must be caught)
+        run: bash tests/mutation_check.sh
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: riptl-linux-x86_64
+          path: rust/target/release/riptl
+          if-no-files-found: error
