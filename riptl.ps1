@@ -11,6 +11,16 @@
 # All output goes to stderr; exit code 1 only when the initial connection
 # or handshake fails.
 
+# Requires PowerShell 7+ (pwsh on Windows). Windows PowerShell 5.1 lacks the
+# .NET Core APIs this script uses (AesGcm, modern ECC exports).
+if ($PSVersionTable.PSVersion.Major -lt 7 -or $PSVersionTable.PSEdition -eq 'Desktop') {
+    [Console]::Error.WriteLine('riptl: this script requires PowerShell 7+ (pwsh).')
+    [Console]::Error.WriteLine('  Windows PowerShell 5.1 is not supported (missing AesGcm / modern ECC).')
+    [Console]::Error.WriteLine('  Install: winget install Microsoft.PowerShell')
+    [Console]::Error.WriteLine('  Run:     pwsh -ExecutionPolicy Bypass -File .\riptl.ps1 -host <host:port>')
+    exit 1
+}
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
