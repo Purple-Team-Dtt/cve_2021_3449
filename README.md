@@ -37,19 +37,27 @@ Requires a stable Rust toolchain. No `unsafe` is used.
 
 ## PowerShell version
 
-`riptl.ps1` is a pure PowerShell 7 implementation of the same tool — the
-TLS 1.2 client stack runs on raw TCP with .NET crypto primitives, and
-X25519 / ChaCha20 / Poly1305 (which .NET does not expose) are implemented
-in-script on `System.Numerics.BigInteger`. It passes the same 14-case golden
-suite as the Rust binary, including the live vulnerable-server case.
+`riptl.ps1` is a pure PowerShell implementation of the same tool — the
+TLS 1.2 client stack runs on raw TCP. It works on **both** PowerShell 7
+(pwsh) and the built-in **Windows PowerShell 5.1**: AES-GCM, RSA-PSS
+verification and the GF(2^128) GHASH are implemented in-script
+(`AesGcm` and PSS support are missing on .NET Framework), as are
+X25519 / ChaCha20 / Poly1305 on `System.Numerics.BigInteger`. It passes
+the same 14-case golden suite as the Rust binary, including the live
+vulnerable-server case.
 
-```sh
-./riptl.ps1 -host <host:port> [-sni <servername>]
-./riptl.ps1 -SelfTest        # RFC vector self-tests (X25519, ChaCha20,
-                             # Poly1305, AEAD, P-256)
+```powershell
+.iptl.ps1 -host <host:port> [-sni <servername>]
+.iptl.ps1 -SelfTest   # RFC/NIST vector self-tests (X25519, ChaCha20,
+                        # Poly1305, AEAD, AES-GCM, P-256)
 ```
 
-Requires PowerShell 7+ (pwsh).
+On Windows, if the script is blocked by the execution policy:
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File .\riptl.ps1 -host ...   # PowerShell 7
+powershell -ExecutionPolicy Bypass -File .\riptl.ps1 -host ...  # 5.1 works too
+```
 
 ## Usage
 

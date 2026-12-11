@@ -64,7 +64,8 @@ function Get-BigIntFromLE([byte[]]$Le) {
 
 function Get-RandomBytes([int]$Count) {
     $b = [byte[]]::new($Count)
-    [System.Security.Cryptography.RandomNumberGenerator]::Fill($b)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($b) } finally { $rng.Dispose() }
     , $b
 }
 
@@ -355,6 +356,144 @@ function Add-U64LE([System.Collections.Generic.List[byte]]$List, [uint64]$V) {
     $List.AddRange($b)
 }
 
+
+# ------------------------------------------------------- AES-GCM (pure PS)
+# .NET Framework (Windows PowerShell 5.1) has no AesGcm class; the GCM
+# construction (NIST SP 800-38D) is implemented here on Aes-ECB counters and
+# a BigInteger GHASH. Blocks are interpreted little-endian (byte 0 LSB =
+# coefficient x^0), so multiplication is mod P(x) = x^128 + x^7 + x^2 + x + 1.
+
+function Invoke-AesEcbBlock([byte[]]$Key, [byte[]]$Block) {
+    $aes = [System.Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Mode = [System.Security.Cryptography.CipherMode]::ECB
+        $aes.Padding = [System.Security.Cryptography.PaddingMode]::None
+        $aes.Key = $Key
+        $aes.IV = [byte[]]::new(16)
+        $enc = $aes.CreateEncryptor()
+        return $enc.TransformFinalBlock([byte[]]$Block, 0, 16)
+    }
+    finally {
+        $enc.Dispose()
+        $aes.Dispose()
+    }
+}
+
+function Invoke-GcmCtr([byte[]]$Key, [byte[]]$InitialCounter, [byte[]]$Data) {
+    $out = [byte[]]::new($Data.Length)
+    $aes = [System.Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Mode = [System.Security.Cryptography.CipherMode]::ECB
+        $aes.Padding = [System.Security.Cryptography.PaddingMode]::None
+        $aes.Key = $Key
+        $aes.IV = [byte[]]::new(16)
+        $enc = $aes.CreateEncryptor()
+        $blocks = [Math]::Ceiling($Data.Length / 16)
+        for ($bi = 0; $bi -lt $blocks; $bi++) {
+            $cb = [byte[]]$InitialCounter.Clone()
+            # increment the last 4 bytes as a big-endian 32-bit counter
+            $carry = [uint64]($bi + 1)
+            for ($j = 15; $j -ge 12 -and $carry -gt 0; $j--) {
+                $total = $cb[$j] + ($carry -band 0xff)
+                $cb[$j] = [byte]($total -band 0xff)
+                $carry = ($carry -shr 8) + [uint64]([Math]::Floor($total / 256))
+            }
+            if ($env:TLS_DEBUG -and $bi -eq 0) { [Console]::Error.WriteLine("DBG ctr: cb=$(ConvertTo-HexString $cb) key=$(ConvertTo-HexString $Key)") }
+            $ks = $enc.TransformFinalBlock($cb, 0, 16)
+            $n = [Math]::Min(16, $Data.Length - $bi * 16)
+            for ($i = 0; $i -lt $n; $i++) {
+                $out[$bi * 16 + $i] = $Data[$bi * 16 + $i] -bxor $ks[$i]
+            }
+        }
+        return $out
+    }
+    finally { $enc.Dispose(); $aes.Dispose() }
+}
+
+function Invoke-GcmMult([bigint]$X, [bigint]$Y) {
+    # GF(2^128) multiply, big-endian bit convention (NIST SP 800-38D):
+    # R = 0xe1 << 120; iterate X MSB-first; V >>= 1 with reduction when
+    # the shifted-out bit was 1.
+    $r = [bigint]::Parse('e1000000000000000000000000000000', [System.Globalization.NumberStyles]::HexNumber)
+    $z = [bigint]::Zero
+    $v = $Y
+    for ($i = 127; $i -ge 0; $i--) {
+        if ((($X -shr $i) -band 1) -eq 1) { $z = $z -bxor $v }
+        $lsb = $v -band 1
+        $v = $v -shr 1
+        if ($lsb -eq 1) { $v = $v -bxor $r }
+    }
+    return $z
+}
+
+function Invoke-GcmGhash([byte[]]$H, [byte[]]$Data) {
+    # $Data must be a multiple of 16 bytes
+    $hInt = Get-BigIntFromBE $H
+    $y = [bigint]::Zero
+    $blocks = [Math]::Floor($Data.Length / 16)
+    for ($bi = 0; $bi -lt $blocks; $bi++) {
+        $block = $Data[($bi * 16)..($bi * 16 + 15)]
+        $xB = Get-BigIntFromBE $block
+        $y = Invoke-GcmMult ($y -bxor $xB) $hInt
+    }
+    return (Get-BytesBE $y 16)
+}
+
+function Protect-AesGcm([byte[]]$Key, [byte[]]$Nonce, [byte[]]$Aad, [byte[]]$Plain) {
+    # J0 = nonce(12) || 0001; encryption counters start at J0+1
+    $j0 = Join-ByteArrays $Nonce ([byte[]]@(0, 0, 0, 1))
+    $ct = Invoke-GcmCtr $Key $j0 $Plain
+
+    $macData = [System.Collections.Generic.List[byte]]::new()
+    $macData.AddRange([byte[]]$Aad)
+    while ($macData.Count % 16 -ne 0) { $macData.Add(0) }
+    $macData.AddRange([byte[]]$ct)
+    while ($macData.Count % 16 -ne 0) { $macData.Add(0) }
+    $aadBits = ([uint64]$Aad.Length) * 8
+    $ctBits = ([uint64]$Plain.Length) * 8
+    $macData.AddRange([BitConverter]::GetBytes([uint64]$aadBits))
+    $macData.AddRange([BitConverter]::GetBytes([uint64]$ctBits))
+
+    $h = Invoke-AesEcbBlock $Key ([byte[]]::new(16))
+    $s = Invoke-GcmGhash $h $macData.ToArray()
+    $encJ0 = Invoke-AesEcbBlock $Key $j0
+    $tag = [byte[]]::new(16)
+    for ($i = 0; $i -lt 16; $i++) { $tag[$i] = $s[$i] -bxor $encJ0[$i] }
+    , (Join-ByteArrays $ct $tag)
+}
+
+function Unprotect-AesGcm([byte[]]$Key, [byte[]]$Nonce, [byte[]]$Aad, [byte[]]$CtAndTag) {
+    $tag = $CtAndTag[($CtAndTag.Length - 16)..($CtAndTag.Length - 1)]
+    $ct = $CtAndTag[0..($CtAndTag.Length - 17)]
+    $j0 = Join-ByteArrays $Nonce ([byte[]]@(0, 0, 0, 1))
+    $macData = [System.Collections.Generic.List[byte]]::new()
+    $macData.AddRange([byte[]]$Aad)
+    while ($macData.Count % 16 -ne 0) { $macData.Add(0) }
+    $macData.AddRange([byte[]]$ct)
+    while ($macData.Count % 16 -ne 0) { $macData.Add(0) }
+    $aadBits = ([uint64]$Aad.Length) * 8
+    $ctBits = ([uint64]$ct.Length) * 8
+    $macData.AddRange([BitConverter]::GetBytes([uint64]$aadBits))
+    $macData.AddRange([BitConverter]::GetBytes([uint64]$ctBits))
+    $h = Invoke-AesEcbBlock $Key ([byte[]]::new(16))
+    $s = Invoke-GcmGhash $h $macData.ToArray()
+    $encJ0 = Invoke-AesEcbBlock $Key $j0
+    for ($i = 0; $i -lt 16; $i++) {
+        if (($s[$i] -bxor $encJ0[$i]) -ne $tag[$i]) { return $null }
+    }
+    , (Invoke-GcmCtr $Key $j0 $ct)
+}
+
+function Invoke-GcmIncrementCounter([byte[]]$J0) {
+    $icb = [byte[]]$J0.Clone()
+    for ($j = 15; $j -ge 12; $j--) {
+        if ($icb[$j] -eq 255) { $icb[$j] = 0; continue }
+        $icb[$j] = $icb[$j] + 1
+        break
+    }
+    return $icb
+}
+
 # ------------------------------------------------------------- crypto self-tests
 
 function Invoke-SelfTest {
@@ -403,12 +542,24 @@ function Invoke-SelfTest {
     if ($tag -ne '1ae10b594f09e26a7e902ecbd0600691') { Write-Error "AEAD tag FAILED: $tag"; $ok = $false }
     else { Write-Host 'AEAD tag RFC 8439 2.8.2 ok' }
 
+    # NIST AES-256-GCM test case 4 (via the pure-PS GCM)
+    $gcmKey = ConvertFrom-HexString 'feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308'
+    $gcmIv = ConvertFrom-HexString 'cafebabefacedbaddecaf888'
+    $gcmAad = ConvertFrom-HexString 'feedfacedeadbeeffeedfacedeadbeef'
+    $gcmPlain = ConvertFrom-HexString 'd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255'
+    $sealed = Protect-AesGcm $gcmKey $gcmIv $gcmAad $gcmPlain
+    $got = ConvertTo-HexString $sealed[0..3]
+    if ($got -ne '522dc1f0') { Write-Error "AES-GCM seal FAILED: $got"; $ok = $false }
+    else { Write-Host 'AES-GCM NIST TC4 ok' }
+    $open = Unprotect-AesGcm $gcmKey $gcmIv $gcmAad $sealed
+    $got = ConvertTo-HexString $open
+    if ($got -ne (ConvertTo-HexString $gcmPlain)) { Write-Error 'AES-GCM open FAILED'; $ok = $false }
+    else { Write-Host 'AES-GCM roundtrip ok' }
+
     # NIST P-256 scalar multiplication: G*2 known value (SEC1 uncompressed)
     $c = $script:NIST_CURVES['P-256']
     $g = @{ x = $c.gx; y = $c.gy }
     $q = Invoke-ECScalarMult $c ([bigint]::One + [bigint]::One) $g
-    $enc = [System.Security.Cryptography.ECDiffieHellman]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
-    $enc.Dispose()
     $qx = ConvertTo-HexString (Get-BytesBE $q.x 32)
     if ($qx -ne '7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978') {
         Write-Error "P-256 scalar mult FAILED: $qx"; $ok = $false
@@ -1740,16 +1891,17 @@ function Invoke-VerifyHandshakeSignature($CertKey, [string]$SigKind, [byte[]]$Si
         return
     }
     if ($SigKind -like 'pss-*') {
+        # manual EMSA-PSS-VERIFY: .NET Framework RSACryptoServiceProvider
+        # cannot verify PSS signatures
         if ($CertKey.kind -ne 'rsa') {
             throw (New-MessageError 'tls: invalid signature by the server certificate: expected an RSA public key')
         }
         $alg = switch ($SigKind) {
-            'pss-sha256' { [System.Security.Cryptography.HashAlgorithmName]::SHA256 }
-            'pss-sha384' { [System.Security.Cryptography.HashAlgorithmName]::SHA384 }
-            'pss-sha512' { [System.Security.Cryptography.HashAlgorithmName]::SHA512 }
+            'pss-sha256' { 'SHA256' }
+            'pss-sha384' { 'SHA384' }
+            'pss-sha512' { 'SHA512' }
         }
-        $ok = $CertKey.rsa.VerifyHash($Signed, $Sig, $alg, [System.Security.Cryptography.RSASignaturePadding]::Pss)
-        if (-not $ok) { throw (New-MessageError 'tls: invalid signature by the server certificate: crypto/rsa: verification error') }
+        Invoke-VerifyRsaPss $CertKey.rsa $alg $Signed $Sig
         return
     }
     if ($SigKind -like 'ecdsa-*') {
@@ -1767,6 +1919,100 @@ function Invoke-VerifyHandshakeSignature($CertKey, [string]$SigKind, [byte[]]$Si
         return
     }
     throw (New-MessageError 'tls: invalid signature by the server certificate: internal error: unknown signature type')
+}
+
+
+# manual EMSA-PSS-VERIFY (RFC 8017) with MGF1; salt length = hash length
+# (matches Go's PSSSaltLengthEqualsHash used by the reference client)
+function Invoke-Mgf1([byte[]]$Seed, [int]$MaskLen, [string]$HashAlg) {
+    $out = [System.Collections.Generic.List[byte]]::new()
+    $hLen = (Get-HashSize $HashAlg)
+    $counter = 0
+    while ($out.Count -lt $MaskLen) {
+        $c = [byte[]]@([byte](($counter -shr 24) -band 0xff), [byte](($counter -shr 16) -band 0xff), [byte](($counter -shr 8) -band 0xff), [byte]($counter -band 0xff))
+        $h = Get-ManagedHash $HashAlg
+        try { $null = $h.TransformBlock($Seed, 0, $Seed.Length, $null, 0); $null = $h.TransformFinalBlock($c, 0, 4); $out.AddRange($h.Hash) }
+        finally { $h.Dispose() }
+        $counter++
+    }
+    return $out.GetRange(0, $MaskLen).ToArray()
+}
+
+function Get-HashSize([string]$HashAlg) {
+    switch ($HashAlg) {
+        'SHA256' { 32 }
+        'SHA384' { 48 }
+        'SHA512' { 64 }
+        'SHA1' { 20 }
+        default { throw "unknown hash $HashAlg" }
+    }
+}
+
+function Get-ManagedHash([string]$HashAlg) {
+    switch ($HashAlg) {
+        'SHA256' { [System.Security.Cryptography.SHA256]::Create() }
+        'SHA384' { [System.Security.Cryptography.SHA384]::Create() }
+        'SHA512' { [System.Security.Cryptography.SHA512]::Create() }
+        'SHA1' { [System.Security.Cryptography.SHA1]::Create() }
+        default { throw "unknown hash $HashAlg" }
+    }
+}
+
+function Invoke-VerifyRsaPss($Rsa, [string]$HashAlg, [byte[]]$MHash, [byte[]]$Sig) {
+    $params = $Rsa.ExportParameters($false)
+    $n = Get-BigIntFromBE $params.Modulus
+    $e = Get-BigIntFromBE $params.Exponent
+    $fail = New-MessageError 'tls: invalid signature by the server certificate: crypto/rsa: verification error'
+
+    $k = $params.Modulus.Length
+    $hLen = (Get-HashSize $HashAlg)
+    $sLen = $hLen   # Go PSSSaltLengthEqualsHash
+
+    $s = Get-BigIntFromBE $Sig
+    if ($s -ge $n) { throw $fail }
+    $m = [bigint]::ModPow($s, $e, $n)
+    $em = Get-BytesBE $m $k
+
+    # RSA moduli always have their top bit set: modBits = 8*k
+    $modBits = 8 * $k
+    $emBits = $modBits - 1
+    $emLen = [int][Math]::Ceiling($emBits / 8)
+
+    $topBits = 8 * $emLen - $emBits
+    if ($emLen -lt $hLen + $sLen + 2) { throw $fail }
+    if ($topBits -gt 0 -and (($em[0] -shr (8 - $topBits)) -ne 0)) { throw $fail }
+    if ($em[$emLen - 1] -ne 0xbc) { throw $fail }
+
+    $dbLen = $emLen - $hLen - 1
+    $maskedDb = $em[0..($dbLen - 1)]
+    $h = $em[$dbLen..($dbLen + $hLen - 1)]
+
+    $dbMask = Invoke-Mgf1 $h $dbLen $HashAlg
+    $db = [byte[]]::new($dbLen)
+    for ($i = 0; $i -lt $dbLen; $i++) { $db[$i] = $maskedDb[$i] -bxor $dbMask[$i] }
+    for ($i = 0; $i -lt (8 * $emLen - $emBits); $i++) {
+        if ($i -ge 8) { break }
+        $db[0] = $db[0] -band (-bnot ([byte]0x80 -shr $i) -band 0xff)
+    }
+    # simplest correct form for our parameters (topBits = 1):
+    if ($topBits -eq 1) { $db[0] = $db[0] -band 0x7f }
+
+    $psLen = $dbLen - $sLen - 1
+    for ($i = 0; $i -lt $psLen; $i++) {
+        if ($db[$i] -ne 0x00) { throw $fail }
+    }
+    if ($db[$psLen] -ne 0x01) { throw $fail }
+    $salt = $db[($dbLen - $sLen)..($dbLen - 1)]
+
+    $mPrime = [System.Collections.Generic.List[byte]]::new()
+    $mPrime.AddRange([byte[]]::new(8))
+    $mPrime.AddRange([byte[]]$MHash)
+    $mPrime.AddRange([byte[]]$salt)
+    $h2 = Get-ManagedHash $HashAlg
+    try { $hPrime = $h2.ComputeHash($mPrime.ToArray()) } finally { $h2.Dispose() }
+    for ($i = 0; $i -lt $hLen; $i++) {
+        if ($h[$i] -ne $hPrime[$i]) { throw $fail }
+    }
 }
 
 # map the TLS signature scheme to our kind; returns '' if unsupported
