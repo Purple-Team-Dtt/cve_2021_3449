@@ -1,4 +1,4 @@
-#!/usr/bin/env pwsh
+​#!/usr/bin/env pwsh
 # riptl - CVE-2021-3449 (TLS 1.2 ClientHello renegotiation DoS) tester.
 # Pure PowerShell 7 implementation: the TLS 1.2 client stack runs on raw
 # TCP with .NET crypto primitives; X25519 / ChaCha20 / Poly1305 are
@@ -13,13 +13,7 @@
 
 # Requires PowerShell 7+ (pwsh on Windows). Windows PowerShell 5.1 lacks the
 # .NET Core APIs this script uses (AesGcm, modern ECC exports).
-if ($PSVersionTable.PSVersion.Major -lt 7 -or $PSVersionTable.PSEdition -eq 'Desktop') {
-    [Console]::Error.WriteLine('riptl: this script requires PowerShell 7+ (pwsh).')
-    [Console]::Error.WriteLine('  Windows PowerShell 5.1 is not supported (missing AesGcm / modern ECC).')
-    [Console]::Error.WriteLine('  Install: winget install Microsoft.PowerShell')
-    [Console]::Error.WriteLine('  Run:     pwsh -ExecutionPolicy Bypass -File .\riptl.ps1 -host <host:port>')
-    exit 1
-}
+# (PS 5.1 patch) guard PS7+ eliminado para permitir Windows PowerShell 5.1
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -1147,23 +1141,16 @@ class Bulk {
 
         switch ($this.Kind) {
             'gcm' {
-                # nonce = fixedIV(4) || explicit(8); AAD length = PLAINTEXT length
                 $nonce = Join-ByteArrays $this.FixedIv $explicit
                 $aad = [byte[]]::new(13)
                 [Array]::Copy($Seq, $aad, 8)
                 [Array]::Copy($Header, 0, $aad, 8, 5)
                 $aad[11] = [byte](($Plain.Length -shr 8) -band 0xff)
                 $aad[12] = [byte]($Plain.Length -band 0xff)
-                $gcm = [System.Security.Cryptography.AesGcm]::new($this.Key)
-                try {
-                    $ct = [byte[]]::new($Plain.Length)
-                    $tag = [byte[]]::new(16)
-                    $gcm.Encrypt([byte[]]$nonce, [byte[]]$body.ToArray(), $ct, $tag, [byte[]]$aad)
-                    if ($explicit.Length -gt 0) { $body.Clear(); $body.AddRange($explicit) }
-                    $body.AddRange([byte[]]$ct)
-                    $body.AddRange([byte[]]$tag)
-                }
-                finally { $gcm.Dispose() }
+                $sealed = Protect-AesGcm $this.Key $nonce $aad ([byte[]]$body.ToArray())
+                if ($explicit.Length -gt 0) { $body.Clear(); $body.AddRange($explicit) }
+                $body.AddRange([byte[]]($sealed[0..($sealed.Length - 17)]))
+                $body.AddRange([byte[]]($sealed[($sealed.Length - 16)..($sealed.Length - 1)]))
             }
             'chacha' {
                 # nonce = mask(12) with [4..12] XOR seq
@@ -1223,17 +1210,12 @@ class Bulk {
                 [Array]::Copy($Header, 0, $aad, 8, 3)
                 $aad[11] = [byte](($n -shr 8) -band 0xff)
                 $aad[12] = [byte]($n -band 0xff)
-                $gcm = [System.Security.Cryptography.AesGcm]::new($this.Key)
-                try {
-                    $plain = [byte[]]::new($n)
-                    $tag = [byte[]]::new(16)
-                    [Array]::Copy($ct, $n, $tag, 0, 16)
-                    $gcm.Decrypt([byte[]]$nonce, [byte[]]$ct[0..($n - 1)], $tag, $plain, [byte[]]$aad) | Out-Null
-                    return $plain
-                    return $plain
-                }
-                catch { return $null }
-                finally { $gcm.Dispose() }
+                $ctAndTag = [byte[]]::new($n + 16)
+                [Array]::Copy($ct, 0, $ctAndTag, 0, $n)
+                [Array]::Copy($ct, $n, $ctAndTag, $n, 16)
+                $plain = Unprotect-AesGcm $this.Key $nonce $aad $ctAndTag
+                if ($null -eq $plain) { return $null }
+                return $plain
             }
             'chacha' {
                 if ($Payload.Length -lt 16) { return $null }
@@ -2736,8 +2718,7 @@ function Invoke-RiptlFlags([string[]]$ArgList) {
 # or piped through Invoke-Expression (the GPO AllSigned workaround:
 # execution policies govern script FILES, not interactive commands), only
 # the functions get defined.
-$runningAsFile = ($null -ne $MyInvocation.MyCommand.Path -and
-                  $MyInvocation.MyCommand.Path -eq $PSCommandPath)
+$runningAsFile = -not [string]::IsNullOrEmpty($PSCommandPath)
 $isDotSourced = ($MyInvocation.InvocationName -eq '.')
 
 if (-not $runningAsFile -or $isDotSourced) {
