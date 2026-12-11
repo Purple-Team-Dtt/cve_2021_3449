@@ -47,16 +47,29 @@ the same 14-case golden suite as the Rust binary, including the live
 vulnerable-server case.
 
 ```powershell
-.iptl.ps1 -host <host:port> [-sni <servername>]
-.iptl.ps1 -SelfTest   # RFC/NIST vector self-tests (X25519, ChaCha20,
+.
+iptl.ps1 -host <host:port> [-sni <servername>]
+.
+iptl.ps1 -SelfTest   # RFC/NIST vector self-tests (X25519, ChaCha20,
                         # Poly1305, AEAD, AES-GCM, P-256)
 ```
 
-On Windows, if the script is blocked by the execution policy:
+On Windows, if the script is blocked by the execution policy
+(`PSSecurityException` / `UnauthorizedAccess`):
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File .\riptl.ps1 -host ...   # PowerShell 7
-powershell -ExecutionPolicy Bypass -File .\riptl.ps1 -host ...  # 5.1 works too
+Set-ExecutionPolicy -Scope Process Bypass
+.\riptl.ps1 -host 64.225.77.122:443
+```
+
+If the policy is **forced by group policy** (Set-ExecutionPolicy reports it
+"queda invalidado por una directiva de un ámbito más específico"), load the
+script through the console instead — policies govern script *files*, not
+interactive commands:
+
+```powershell
+Get-Content .\riptl.ps1 -Raw | Invoke-Expression
+Invoke-RiptlCli -TargetHost '64.225.77.122:443'
 ```
 
 ## Usage
